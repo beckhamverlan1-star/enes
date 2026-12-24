@@ -483,33 +483,65 @@
     import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     // =========================================================================
-    // 1. FIREBASE BAŞLATMA (Güvenli Fallback ile)
+    // 1. FIREBASE BAŞLATMA (Güvenli Fallback & ensureAuth Güvencesi)
     // =========================================================================
     let db = null;
     let auth = null;
     let currentUser = null;
     let appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
     let onlineReady = false;
+    let authPromise = null;
 
-    async function initFirebase() {
+    function initFirebaseApp() {
+      if (db && auth) return true;
       try {
-        if (typeof __firebase_config === 'undefined') {
+        if (typeof __firebase_config === 'undefined' || !__firebase_config) {
           onlineReady = false;
-          return;
+          return false;
         }
-        const firebaseConfig = JSON.parse(__firebase_config);
+        const firebaseConfig = typeof __firebase_config === 'string'
+          ? JSON.parse(__firebase_config)
+          : __firebase_config;
         const app = initializeApp(firebaseConfig);
         auth = getAuth(app);
         db = getFirestore(app);
+        return true;
+      } catch (err) {
+        console.error("Firebase başlatma hatası:", err);
+        onlineReady = false;
+        return false;
+      }
+    }
 
-        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-          await signInWithCustomToken(auth, __initial_auth_token);
-        } else {
-          await signInAnonymously(auth);
-        }
-        currentUser = auth.currentUser;
-        onlineReady = !!currentUser;
+    async function ensureAuth() {
+      if (currentUser && db) return currentUser;
+      if (!initFirebaseApp()) {
+        throw new Error('Firebase yapılandırması eksik veya geçersiz.');
+      }
+      if (!authPromise) {
+        authPromise = (async () => {
+          try {
+            if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+              await signInWithCustomToken(auth, __initial_auth_token);
+            } else {
+              await signInAnonymously(auth);
+            }
+            currentUser = auth.currentUser;
+            onlineReady = !!currentUser;
+            return currentUser;
+          } catch (err) {
+            authPromise = null;
+            onlineReady = false;
+            throw err;
+          }
+        })();
+      }
+      return authPromise;
+    }
 
+    async function initFirebase() {
+      try {
+        await ensureAuth();
         // URL'de ?room=XXXXXX varsa otomatik katılmayı dene
         const params = new URLSearchParams(window.location.search);
         const roomParam = params.get('room');
@@ -519,7 +551,7 @@
           await joinOnlineRoom(roomParam.toUpperCase());
         }
       } catch (err) {
-        console.error("Firebase başlatma hatası:", err);
+        console.error("Otomatik Firebase oturum hatası:", err);
         onlineReady = false;
       }
     }
@@ -772,7 +804,7 @@
 
       if (mode === 'online' && roomCode && db && currentUser && (playerRole === 'w' || playerRole === 'b')) {
         try {
-          await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chess_rooms', roomCode), {
+          await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chessRooms', roomCode), {
             status: 'finished',
             winner: gameOverWinner,
             endReason: 'timeout',
@@ -1062,7 +1094,7 @@
         }
 
         try {
-          await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chess_rooms', roomCode), payload);
+          await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chessRooms', roomCode), payload);
         } catch (err) {
           console.error('Hamle gönderilemedi:', err);
           showToast('Bağlantı hatası: Hamle senkronize edilemedi.');
@@ -1106,13 +1138,22 @@
     }
 
     async function createOnlineRoom() {
-      if (!onlineReady || !db || !currentUser) {
-        lobbyStatusCreate.textContent = 'Online bağlantı kullanılamıyor. Aynı cihazda oynayabilirsiniz.';
+      const btnCreate = document.getElementById('btn-create-room');
+      const originalText = btnCreate.textContent;
+      lobbyStatusCreate.classList.add('hidden');
+      btnCreate.disabled = true;
+      btnCreate.textContent = 'Oda oluşturuluyor...';
+
+      try {
+        await ensureAuth();
+      } catch (err) {
+        lobbyStatusCreate.innerHTML = 'Online bağlantı kurulamadı. Aşağıdaki <b>Aynı Cihazda Oyna</b> seçeneği ile çevrimdışı devam edebilirsiniz.';
         lobbyStatusCreate.classList.remove('hidden');
+        btnCreate.disabled = false;
+        btnCreate.textContent = originalText;
         return;
       }
 
-      lobbyStatusCreate.classList.add('hidden');
       const [baseSec, incSec] = timeControlSelect.value.split(',').map(Number);
       const code = generateRoomCode();
 
@@ -1142,12 +1183,15 @@
       };
 
       try {
-        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chess_rooms', code), initialData);
+        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chessRooms', code), initialData);
         enterOnlineRoom(code, creatorColor);
       } catch (err) {
         console.error(err);
-        lobbyStatusCreate.textContent = 'Oda oluşturulamadı. Tekrar deneyin.';
+        lobbyStatusCreate.textContent = 'Oda oluşturulamadı (' + (err?.message || 'bağlantı hatası') + '). Tekrar deneyin veya yerel modda oynayın.';
         lobbyStatusCreate.classList.remove('hidden');
+      } finally {
+        btnCreate.disabled = false;
+        btnCreate.textContent = originalText;
       }
     }
 
@@ -1158,14 +1202,24 @@
         lobbyStatusJoin.classList.remove('hidden');
         return;
       }
-      if (!onlineReady || !db || !currentUser) {
-        lobbyStatusJoin.textContent = 'Online bağlantı hazır değil.';
+
+      const btnJoin = document.getElementById('btn-join-room');
+      const originalText = btnJoin.textContent;
+      lobbyStatusJoin.classList.add('hidden');
+      btnJoin.disabled = true;
+      btnJoin.textContent = 'Odaya bağlanılıyor...';
+
+      try {
+        await ensureAuth();
+      } catch (err) {
+        lobbyStatusJoin.textContent = 'Online bağlantı kurulamadı. Lütfen yerel/çevrimdışı modu kullanın.';
         lobbyStatusJoin.classList.remove('hidden');
+        btnJoin.disabled = false;
+        btnJoin.textContent = originalText;
         return;
       }
 
-      lobbyStatusJoin.classList.add('hidden');
-      const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'chess_rooms', code);
+      const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'chessRooms', code);
 
       try {
         const snap = await getDoc(roomRef);
@@ -1192,8 +1246,11 @@
         enterOnlineRoom(code, assignedRole);
       } catch (err) {
         console.error(err);
-        lobbyStatusJoin.textContent = 'Odaya katılırken bir hata oluştu.';
+        lobbyStatusJoin.textContent = 'Odaya katılırken bir hata oluştu. Lütfen tekrar deneyin.';
         lobbyStatusJoin.classList.remove('hidden');
+      } finally {
+        btnJoin.disabled = false;
+        btnJoin.textContent = originalText;
       }
     }
 
@@ -1219,7 +1276,7 @@
       document.getElementById('mode-subtitle').textContent = `Online oda: ${code}`;
       waitingRoomCode.textContent = code;
 
-      const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'chess_rooms', code);
+      const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'chessRooms', code);
       roomUnsub = onSnapshot(roomRef, (snap) => {
         if (!snap.exists()) return;
         const data = snap.data();
@@ -1319,7 +1376,7 @@
       }
       if (!roomCode || !db || !currentUser || playerRole === 'spectator') return;
       try {
-        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chess_rooms', roomCode), {
+        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chessRooms', roomCode), {
           fen: new Chess().fen(),
           pgn: '',
           lastMove: null,
@@ -1592,7 +1649,7 @@
       }
       if (!roomCode || !db || playerRole === 'spectator') return;
       try {
-        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chess_rooms', roomCode), {
+        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chessRooms', roomCode), {
           drawOfferBy: playerRole
         });
         showToast('Beraberlik teklifi gönderildi.');
@@ -1602,7 +1659,7 @@
     document.getElementById('btn-accept-draw').addEventListener('click', async () => {
       if (!roomCode || !db) return;
       try {
-        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chess_rooms', roomCode), {
+        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chessRooms', roomCode), {
           status: 'finished',
           winner: null,
           endReason: 'draw_agreed',
@@ -1615,7 +1672,7 @@
     document.getElementById('btn-decline-draw').addEventListener('click', async () => {
       if (!roomCode || !db) return;
       try {
-        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chess_rooms', roomCode), {
+        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chessRooms', roomCode), {
           drawOfferBy: null
         });
       } catch (e) {}
@@ -1635,7 +1692,7 @@
 
       if (mode === 'online' && roomCode && db && (playerRole === 'w' || playerRole === 'b')) {
         try {
-          await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chess_rooms', roomCode), {
+          await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'chessRooms', roomCode), {
             status: 'finished',
             winner,
             endReason: 'resign',
